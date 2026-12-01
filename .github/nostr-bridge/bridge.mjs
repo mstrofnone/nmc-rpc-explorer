@@ -6,7 +6,13 @@
 // payload error, or ALL relays rejected the event.
 
 import { readFile } from 'node:fs/promises';
-import { SimplePool } from 'nostr-tools/pool';
+// Use the 'ws' package instead of Node's native (undici) WebSocket: with the
+// native implementation, nostr-tools' pool ws.onerror -> close() -> error
+// recursion ("RangeError: Maximum call stack size exceeded") crashes the
+// process when a relay connection fails on GitHub Actions runners.
+import WebSocket from 'ws';
+import { SimplePool, useWebSocketImplementation } from 'nostr-tools/pool';
+useWebSocketImplementation(WebSocket);
 import { parseArgs, loadConfig, ConfigError, USAGE } from './src/config.mjs';
 import { mapGitHubEvent, repoAddress } from './src/mapping.mjs';
 import { discoverTargetEvent } from './src/discovery.mjs';
