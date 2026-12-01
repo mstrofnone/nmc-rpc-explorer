@@ -1,3 +1,19 @@
+##### nmc-3.6.69
+###### 2026-12-02
+
+**Add operation timestamps to every /names/filter/<key> table.** Each name
+now links to the block heights and shows the block timestamps of its earliest
+name_firstupdate and latest name_update. Names without a name_update retain
+an em dash; a later re-registration (name_firstupdate) does not masquerade as
+a name_update. Active and all-time filter scopes share the same batched
+in-memory lookup, with no per-row RPC requests.
+
+**Hydrate legacy index timestamps without rebuilding the chain.** New op-log
+rows retain their block time. A bounded, resumable background pass resolves
+only the unique heights needed by legacy first/last operation rows and stores
+them in a compact height-indexed cache. Existing operation counts and index
+cursor files remain compatible.
+
 ##### nmc-3.6.68
 ###### 2026-11-19
 

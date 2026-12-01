@@ -33,14 +33,17 @@
 //                          value, so renewals are counted as name_update.
 // Any future/unknown op string is skipped (defensive).
 //
-// Storage (two files in config.filesystemCacheDir, alongside the existing
+// Storage (three files in config.filesystemCacheDir, alongside the existing
 // names-filter-alltime.json snapshot):
 //   names-tx-index-ops.log  - append-only op log, one JSON array per line:
-//                             [height, opCode, name, txid]. opCode:
+//                             [height, opCode, name, txid, blockTime]. opCode:
 //                             0=name_new 1=name_firstupdate 2=name_update.
+//                             blockTime is absent on legacy rows.
 //   names-tx-index.json     - tiny cursor/state file rewritten per batch:
 //                             { version, backfillDone, tipIndexed, tipHash,
 //                               totalOps, namedOps, complete, updatedAt }.
+//   names-tx-index-times.json - sparse-by-height block-time cache used for
+//                               legacy op rows which predate inline times.
 //
 // Backfill: full-chain, NEWEST-FIRST (recent data becomes useful
 // immediately), resumable after restart via the cursor. Indexed region is
@@ -108,7 +111,10 @@ const DEFAULT_CONFIRMATIONS = 6;
 const DEFAULT_BATCH_SIZE = 8;
 const DEFAULT_BATCH_DELAY_MS = 300;
 const DEFAULT_BOARD_CACHE_MS = 60 * 1000;
+const DEFAULT_TIMESTAMP_BATCH_SIZE = 64;
+const DEFAULT_TIMESTAMP_SAVE_INTERVAL_MS = 30 * 1000;
 const STATE_VERSION = 1;
+const TIMES_VERSION = 1;
 
 const OP_CODES = { name_new: 0, name_firstupdate: 1, name_update: 2 };
 const OP_NAMES = ["name_new", "name_firstupdate", "name_update"];
@@ -128,12 +134,16 @@ function createNameTxIndex(options = {}) {
 		batchSize: DEFAULT_BATCH_SIZE,
 		batchDelayMs: DEFAULT_BATCH_DELAY_MS,
 		boardCacheMs: DEFAULT_BOARD_CACHE_MS,
+		timestampBatchSize: DEFAULT_TIMESTAMP_BATCH_SIZE,
+		timestampSaveIntervalMs: DEFAULT_TIMESTAMP_SAVE_INTERVAL_MS,
 		statePath: path.join(config.filesystemCacheDir, "names-tx-index.json"),
 		opsLogPath: path.join(config.filesystemCacheDir, "names-tx-index-ops.log"),
+		timesPath: path.join(config.filesystemCacheDir, "names-tx-index-times.json"),
 		// Injectable chain access (tests inject fakes; production defaults
 		// below hit coreApi/rpcApi lazily to dodge circular imports).
 		getBlockchainInfo: null,   // async () => ({ blocks: <tip height> })
 		fetchBlockByHeight: null,  // async (height) => verbosity-2 block
+		fetchBlockTimeByHeight: null, // async (height) => unix block time
 		logger: null,              // fn(msg string)
 		enabled: true,
 	}, options);
@@ -157,6 +167,11 @@ function createNameTxIndex(options = {}) {
 		const hash = await rpcApi.getRpcDataWithParams({ method: "getblockhash", parameters: [h] });
 		return rpcApi.getRpcDataWithParams({ method: "getblock", parameters: [hash, 2] });
 	});
+	const fetchBlockTimeByHeight = opts.fetchBlockTimeByHeight || (async (h) => {
+		const rpcApi = require("./rpcApi.js");
+		const stats = await rpcApi.getRpcDataWithParams({ method: "getblockstats", parameters: [h, ["time"]] });
+		return stats && stats.time;
+	});
 
 	// --- durable cursor state ---
 	const state = {
@@ -173,6 +188,11 @@ function createNameTxIndex(options = {}) {
 	// --- in-RAM aggregates (windows + counters only; op rows stay on disk) ---
 	let countByHeight = [];                 // height -> all-op count
 	const allTimeByName = new Map();        // name -> packed(total, lastHeight)
+	const firstFirstupdateHeightByName = new Map(); // earliest name_firstupdate height
+	const lastUpdateHeightByName = new Map(); // latest name_update height (not firstupdate)
+	let blockTimeByHeight = [];             // sparse height -> unix time; legacy hydration cache
+	let blockTimesDirty = false;
+	const timestampBackfill = { running: false, complete: false, total: 0, resolved: 0, pending: 0, lastError: null };
 	const windowByName = new Map();         // name -> { heights: [], last }
 	const windowHeightIndex = new Map();    // height -> Map(name -> count)
 
@@ -190,8 +210,47 @@ function createNameTxIndex(options = {}) {
 		return Math.max(0, state.tipIndexed - opts.windowBlocks + 1);
 	}
 
+	function rememberBlockTime(h, time) {
+		if (!Number.isInteger(h) || h < 0 || !Number.isInteger(time) || time <= 0) return;
+		if (blockTimeByHeight[h] == null) {
+			blockTimeByHeight[h] = time;
+			blockTimesDirty = true;
+		}
+	}
+
+	function blockTime(h) {
+		const time = blockTimeByHeight[h];
+		return Number.isInteger(time) && time > 0 ? time : null;
+	}
+
+	function loadBlockTimesSync() {
+		try {
+			if (!fs.existsSync(opts.timesPath)) return;
+			const snap = JSON.parse(fs.readFileSync(opts.timesPath, "utf8"));
+			if (!snap || snap.version !== TIMES_VERSION || !Array.isArray(snap.times)) return;
+			blockTimeByHeight = snap.times.map(time => Number.isInteger(time) && time > 0 ? time : null);
+			log(`nameTxIndex: loaded ${blockTimeByHeight.length} block-time slots`);
+		} catch (e) {
+			log("nameTxIndex: block-time cache load failed: " + e.message);
+		}
+	}
+
+	function writeBlockTimesSync() {
+		if (!blockTimesDirty) return;
+		try {
+			const dir = path.dirname(opts.timesPath);
+			if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+			const tmp = opts.timesPath + "." + process.pid + ".tmp";
+			fs.writeFileSync(tmp, JSON.stringify({ version: TIMES_VERSION, times: blockTimeByHeight }));
+			fs.renameSync(tmp, opts.timesPath);
+			blockTimesDirty = false;
+		} catch (e) {
+			log("nameTxIndex: block-time cache write failed: " + e.message);
+		}
+	}
+
 	// Extract name ops from a verbosity-2 block into compact [h, opCode,
-	// name, txid] rows. Unknown/future op strings are skipped. Bare-string
+	// name, txid, blockTime] rows. Unknown/future op strings are skipped. Bare-string
 	// txs (non-verbose shape) carry no nameOp metadata and are skipped.
 	function extractOpsFromBlock(block) {
 		const rows = [];
@@ -204,7 +263,7 @@ function createNameTxIndex(options = {}) {
 				if (!nameOp || typeof nameOp.op !== "string") continue;
 				const opCode = OP_CODES[nameOp.op];
 				if (opCode === undefined) continue;
-				rows.push([h, opCode, (nameOp.name != null ? nameOp.name : null), tx.txid || null]);
+				rows.push([h, opCode, (nameOp.name != null ? nameOp.name : null), tx.txid || null, block.time || null]);
 			}
 		}
 		return rows;
@@ -212,11 +271,19 @@ function createNameTxIndex(options = {}) {
 
 	// Apply one op row to the in-RAM aggregates. `name` may be null
 	// (name_new): counted globally, never per-name.
-	function applyOp(h, opCode, name) {
+	function applyOp(h, opCode, name, time) {
+		rememberBlockTime(h, time);
 		countByHeight[h] = (countByHeight[h] || 0) + 1;
 		state.totalOps++;
 		if (name == null) return;
 		state.namedOps++;
+		if (opCode === OP_CODES.name_firstupdate) {
+			const previous = firstFirstupdateHeightByName.get(name);
+			if (previous == null || h < previous) firstFirstupdateHeightByName.set(name, h);
+		} else if (opCode === OP_CODES.name_update) {
+			const previous = lastUpdateHeightByName.get(name);
+			if (previous == null || h > previous) lastUpdateHeightByName.set(name, h);
+		}
 		const packed = allTimeByName.get(name) || 0;
 		const total = unpackTotal(packed) + 1;
 		const last = Math.max(unpackLast(packed), h);
@@ -305,6 +372,8 @@ function createNameTxIndex(options = {}) {
 	async function streamLogIntoMemory() {
 		countByHeight = [];
 		allTimeByName.clear();
+		firstFirstupdateHeightByName.clear();
+		lastUpdateHeightByName.clear();
 		windowByName.clear();
 		windowHeightIndex.clear();
 		state.totalOps = 0;
@@ -319,7 +388,7 @@ function createNameTxIndex(options = {}) {
 			let rec;
 			try { rec = JSON.parse(line); } catch { continue; }
 			if (!Array.isArray(rec) || rec.length < 3) continue;
-			applyOp(rec[0], rec[1], rec[2]);
+			applyOp(rec[0], rec[1], rec[2], rec[4]);
 		}
 		boardsDirty = true;
 	}
@@ -333,6 +402,59 @@ function createNameTxIndex(options = {}) {
 		await fs.promises.appendFile(opts.opsLogPath, buf);
 	}
 
+	// Resolve block times for legacy op rows. Only heights still referenced by
+	// a name's earliest firstupdate or latest update are fetched, rather than
+	// every op row or the whole chain.
+	async function backfillBlockTimes() {
+		if (timestampBackfill.running) return;
+		timestampBackfill.running = true;
+		timestampBackfill.lastError = null;
+		const heights = new Set();
+		for (const h of firstFirstupdateHeightByName.values()) if (blockTime(h) == null) heights.add(h);
+		for (const h of lastUpdateHeightByName.values()) if (blockTime(h) == null) heights.add(h);
+		const pending = Array.from(heights).sort((a, b) => a - b);
+		timestampBackfill.total = pending.length;
+		timestampBackfill.resolved = 0;
+		timestampBackfill.pending = pending.length;
+		timestampBackfill.complete = pending.length === 0;
+		let lastSave = 0;
+		try {
+			let offset = 0;
+			while (!stopped && offset < pending.length) {
+				const batch = pending.slice(offset, offset + opts.timestampBatchSize);
+				try {
+					const times = await utils.pMap(batch, async h => {
+						const time = await fetchBlockTimeByHeight(h);
+						if (!Number.isInteger(time) || time <= 0) throw new Error(`invalid block time at height ${h}`);
+						return time;
+					}, { concurrency: opts.batchSize });
+					for (let i = 0; i < batch.length; i++) rememberBlockTime(batch[i], times[i]);
+					offset += batch.length;
+					timestampBackfill.resolved = offset;
+					timestampBackfill.pending = pending.length - offset;
+					timestampBackfill.lastError = null;
+				} catch (e) {
+					timestampBackfill.lastError = e.message;
+					log(`nameTxIndex: block-time batch failed; retrying: ${e.message}`);
+					await new Promise(resolve => setTimeout(resolve, Math.max(opts.batchDelayMs, 10000)));
+					continue;
+				}
+				if (Date.now() - lastSave >= opts.timestampSaveIntervalMs) {
+					writeBlockTimesSync();
+					lastSave = Date.now();
+				}
+				if (offset < pending.length && opts.batchDelayMs > 0) {
+					await new Promise(resolve => setTimeout(resolve, opts.batchDelayMs));
+				}
+			}
+			timestampBackfill.complete = stopped ? false : timestampBackfill.pending === 0;
+			if (timestampBackfill.complete) log(`nameTxIndex: block-time hydration complete (${timestampBackfill.total} legacy heights)`);
+		} finally {
+			writeBlockTimesSync();
+			timestampBackfill.running = false;
+		}
+	}
+
 	// Index one already-fetched block: extract ops, persist, aggregate.
 	// Order matters: the op log is written BEFORE the in-RAM aggregates are
 	// touched, so a crash leaves the log at least as complete as RAM (replay
@@ -341,7 +463,7 @@ function createNameTxIndex(options = {}) {
 	async function indexFetchedBlock(block) {
 		const rows = extractOpsFromBlock(block);
 		await appendOpsToLog(rows);
-		for (const r of rows) applyOp(r[0], r[1], r[2]);
+		for (const r of rows) applyOp(r[0], r[1], r[2], r[4]);
 		if (rows.length) boardsDirty = true;
 		return rows.length;
 	}
@@ -497,6 +619,7 @@ function createNameTxIndex(options = {}) {
 		loading = true;
 		try {
 			const hadState = loadStateSync();
+			loadBlockTimesSync();
 			await streamLogIntoMemory();
 			if (!hadState) {
 				await initFreshCursor();
@@ -512,6 +635,10 @@ function createNameTxIndex(options = {}) {
 				try { await indexNewBlocks(); } catch { /* recorded */ }
 				try { await backfillLoop(); } catch { /* recorded */ }
 			})();
+			(async () => { try { await backfillBlockTimes(); } catch (e) {
+				timestampBackfill.lastError = e.message;
+				log("nameTxIndex: block-time hydration error: " + e.message);
+			} })();
 		} catch (e) {
 			loading = false;
 			state.lastError = e.message;
@@ -574,6 +701,23 @@ function createNameTxIndex(options = {}) {
 			allTime[name] = unpackTotal(packed);
 		}
 		return { window, allTime };
+	}
+
+	// Earliest name_firstupdate and latest name_update for each requested
+	// name. Times come from the height cache; legacy rows may briefly return
+	// a height with time=null while background hydration catches up.
+	function nameOperationTimestamps(nameSet) {
+		const out = {};
+		if (!nameSet) return out;
+		for (const name of nameSet) {
+			const firstHeight = firstFirstupdateHeightByName.get(name);
+			const lastHeight = lastUpdateHeightByName.get(name);
+			out[name] = {
+				firstFirstupdate: firstHeight == null ? null : { height: firstHeight, time: blockTime(firstHeight) },
+				lastUpdate: lastHeight == null ? null : { height: lastHeight, time: blockTime(lastHeight) },
+			};
+		}
+		return out;
 	}
 
 	// Per-filter-key tx counts for the /utxo-set count-mode toggle.
@@ -652,6 +796,7 @@ function createNameTxIndex(options = {}) {
 			boardsComputedAt,
 			lastError: state.lastError,
 			updatedAt: state.updatedAt,
+			timestamps: Object.assign({}, timestampBackfill),
 		};
 	}
 
@@ -663,6 +808,7 @@ function createNameTxIndex(options = {}) {
 		countNameOpsSince,
 		countNameOpsByNamesSince,
 		countNameOpsByNames,
+		nameOperationTimestamps,
 		countTxsForFilters,
 		mostUpdatedNames,
 		getBoards,
@@ -671,8 +817,9 @@ function createNameTxIndex(options = {}) {
 		// test hooks
 		_backfillBatch: backfillBatch,
 		_backfillLoop: backfillLoop,
+		_backfillBlockTimes: backfillBlockTimes,
 		_initFreshCursor: initFreshCursor,
-		_loadOnly: async () => { const h = loadStateSync(); await streamLogIntoMemory(); loaded = true; return h; },
+		_loadOnly: async () => { const h = loadStateSync(); loadBlockTimesSync(); await streamLogIntoMemory(); loaded = true; return h; },
 	};
 }
 
@@ -702,6 +849,7 @@ const EMPTY_STATUS = {
 	namesTracked: 0, windowBlocks: WINDOW_BLOCKS, windowStart: 0,
 	windowComplete: false, confirmations: DEFAULT_CONFIRMATIONS,
 	percent: 0, boardsComputedAt: 0, lastError: null, updatedAt: null,
+	timestamps: { running: false, complete: false, total: 0, resolved: 0, pending: 0, lastError: null },
 };
 
 // nmc-3.6.61: one rendered page of a /names/filter/<key> match list plus
@@ -720,6 +868,7 @@ function countNameOpsForFilterPage(names, offset, limit) {
 	off = Math.floor(off / lim) * lim;
 	const pageNames = list.slice(off, off + lim);
 	const counts = module.exports.countNameOpsByNames(pageNames);
+	const timestamps = module.exports.nameOperationTimestamps(pageNames);
 	return {
 		pageNames,
 		offset: off,
@@ -730,6 +879,7 @@ function countNameOpsForFilterPage(names, offset, limit) {
 		end: off + pageNames.length,
 		window: counts.window,
 		allTime: counts.allTime,
+		timestamps,
 	};
 }
 
@@ -744,6 +894,7 @@ module.exports = {
 	countNameOpsSince: (h) => (shared ? shared.countNameOpsSince(h) : 0),
 	countNameOpsByNamesSince: (s, h) => (shared ? shared.countNameOpsByNamesSince(s, h) : 0),
 	countNameOpsByNames: (s) => (shared ? shared.countNameOpsByNames(s) : { window: {}, allTime: {} }),
+	nameOperationTimestamps: (s) => (shared ? shared.nameOperationTimestamps(s) : {}),
 	countNameOpsForFilterPage,
 	countTxsForFilters: (lists, h) => (shared ? shared.countTxsForFilters(lists, h) : {}),
 	mostUpdatedNames: (o) => (shared ? shared.mostUpdatedNames(o) : []),
