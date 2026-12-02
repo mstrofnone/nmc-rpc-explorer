@@ -189,6 +189,7 @@ function createNameTxIndex(options = {}) {
 	let countByHeight = [];                 // height -> all-op count
 	const allTimeByName = new Map();        // name -> packed(total, lastHeight)
 	const firstFirstupdateHeightByName = new Map(); // earliest name_firstupdate height
+	const lastFirstupdateHeightByName = new Map(); // latest name_firstupdate height (incl. re-registrations)
 	const lastUpdateHeightByName = new Map(); // latest name_update height (not firstupdate)
 	let blockTimeByHeight = [];             // sparse height -> unix time; legacy hydration cache
 	let blockTimesDirty = false;
@@ -278,8 +279,10 @@ function createNameTxIndex(options = {}) {
 		if (name == null) return;
 		state.namedOps++;
 		if (opCode === OP_CODES.name_firstupdate) {
-			const previous = firstFirstupdateHeightByName.get(name);
-			if (previous == null || h < previous) firstFirstupdateHeightByName.set(name, h);
+			const first = firstFirstupdateHeightByName.get(name);
+			if (first == null || h < first) firstFirstupdateHeightByName.set(name, h);
+			const last = lastFirstupdateHeightByName.get(name);
+			if (last == null || h > last) lastFirstupdateHeightByName.set(name, h);
 		} else if (opCode === OP_CODES.name_update) {
 			const previous = lastUpdateHeightByName.get(name);
 			if (previous == null || h > previous) lastUpdateHeightByName.set(name, h);
@@ -373,6 +376,7 @@ function createNameTxIndex(options = {}) {
 		countByHeight = [];
 		allTimeByName.clear();
 		firstFirstupdateHeightByName.clear();
+		lastFirstupdateHeightByName.clear();
 		lastUpdateHeightByName.clear();
 		windowByName.clear();
 		windowHeightIndex.clear();
@@ -403,14 +407,15 @@ function createNameTxIndex(options = {}) {
 	}
 
 	// Resolve block times for legacy op rows. Only heights still referenced by
-	// a name's earliest firstupdate or latest update are fetched, rather than
-	// every op row or the whole chain.
+	// a name's earliest/latest firstupdate or latest update are fetched, rather
+	// than every op row or the whole chain.
 	async function backfillBlockTimes() {
 		if (timestampBackfill.running) return;
 		timestampBackfill.running = true;
 		timestampBackfill.lastError = null;
 		const heights = new Set();
 		for (const h of firstFirstupdateHeightByName.values()) if (blockTime(h) == null) heights.add(h);
+		for (const h of lastFirstupdateHeightByName.values()) if (blockTime(h) == null) heights.add(h);
 		for (const h of lastUpdateHeightByName.values()) if (blockTime(h) == null) heights.add(h);
 		const pending = Array.from(heights).sort((a, b) => a - b);
 		timestampBackfill.total = pending.length;
@@ -703,7 +708,7 @@ function createNameTxIndex(options = {}) {
 		return { window, allTime };
 	}
 
-	// Earliest name_firstupdate and latest name_update for each requested
+	// Earliest/latest name_firstupdate and latest name_update for each requested
 	// name. Times come from the height cache; legacy rows may briefly return
 	// a height with time=null while background hydration catches up.
 	function nameOperationTimestamps(nameSet) {
@@ -711,9 +716,11 @@ function createNameTxIndex(options = {}) {
 		if (!nameSet) return out;
 		for (const name of nameSet) {
 			const firstHeight = firstFirstupdateHeightByName.get(name);
+			const lastFirstupdateHeight = lastFirstupdateHeightByName.get(name);
 			const lastHeight = lastUpdateHeightByName.get(name);
 			out[name] = {
 				firstFirstupdate: firstHeight == null ? null : { height: firstHeight, time: blockTime(firstHeight) },
+				lastFirstupdate: lastFirstupdateHeight == null ? null : { height: lastFirstupdateHeight, time: blockTime(lastFirstupdateHeight) },
 				lastUpdate: lastHeight == null ? null : { height: lastHeight, time: blockTime(lastHeight) },
 			};
 		}

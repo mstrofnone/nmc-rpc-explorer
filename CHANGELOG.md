@@ -1,3 +1,13 @@
+##### nmc-3.6.70
+###### 2026-12-02
+
+**Add last name_firstupdate to every /names/filter/<key> table.** Active and
+all-time scopes now show the earliest name_firstupdate, latest name_firstupdate
+(including re-registrations), and latest name_update as separate linked block
+timestamps. The shared batched lookup and resumable legacy hydration include
+the additional latest-firstupdate heights without changing existing cursor,
+op-log, or block-time cache formats.
+
 ##### nmc-3.6.69
 ###### 2026-12-02
 
